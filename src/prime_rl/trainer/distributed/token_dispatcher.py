@@ -236,15 +236,23 @@ def _local_reorder(
     *,
     num_experts: int,
     top_k: int,
+    allow_dropped: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     flattened_experts = selected_experts_indices.reshape(-1)
+    admitted_slots = None
+    if allow_dropped:
+        admitted_slots = torch.nonzero(flattened_experts >= 0).squeeze(-1)
+        experts_to_route = flattened_experts[admitted_slots]
+    else:
+        experts_to_route = flattened_experts
     num_tokens_per_expert = torch.histc(
-        flattened_experts.float(),
+        experts_to_route.float(),
         bins=num_experts,
         min=0,
         max=num_experts,
     ).to(torch.int64)
-    route_indices_experts_sorted = stable_argsort(flattened_experts)
+    sorted_positions = stable_argsort(experts_to_route)
+    route_indices_experts_sorted = admitted_slots[sorted_positions] if admitted_slots is not None else sorted_positions
     top_scores_experts_sorted = top_scores.reshape(-1)[route_indices_experts_sorted]
     # A route slot is token_index * top_k + expert_slot (position among selected experts).
     # // top_k recovers its token; keep the full slot index to restore outputs in combine.
@@ -258,6 +266,7 @@ def _combine_routed_output(
     num_tokens: int,
     route_indices_experts_sorted: torch.Tensor,
     scores_after_experts: torch.Tensor | None,
+    dropped_routes_top_k: int | None = None,
 ) -> torch.Tensor:
     output_dtype = routed_output.dtype
     if scores_after_experts is not None:
@@ -267,21 +276,33 @@ def _combine_routed_output(
         return routed_output.to(output_dtype)
 
     dim = routed_output.shape[-1]
-    # There is one output row per selected expert per token.
-    top_k = routed_output.shape[0] // num_tokens
-    # Undo expert-ID sorting so each token's routes can be summed without atomic additions.
-    # Each row is written once, so the buffer needs no initialization.
-    output = torch.empty_like(routed_output)
-    # Copy source row i to its original slot, route_indices_experts_sorted[i].
-    output[route_indices_experts_sorted] = routed_output
+    if dropped_routes_top_k is None:
+        # There is one output row per selected expert per token.
+        top_k = routed_output.shape[0] // num_tokens
+        # Undo expert-ID sorting so each token's routes can be summed without atomic additions.
+        # Each row is written once, so the buffer needs no initialization.
+        output = torch.empty_like(routed_output)
+        # Copy source row i to its original slot, route_indices_experts_sorted[i].
+        output[route_indices_experts_sorted] = routed_output
+    else:
+        # Dropped routes have no output row, so their slots stay zero. The out-of-place copy keeps the output in the
+        # autograd graph even when every route is dropped, so backward still runs the combine collective on every rank.
+        top_k = dropped_routes_top_k
+        output = routed_output.new_zeros((num_tokens * top_k, dim)).index_copy(
+            0, route_indices_experts_sorted, routed_output
+        )
     accumulation_dtype = torch.float32 if output.dtype in (torch.bfloat16, torch.float16) else output.dtype
     return output.view(num_tokens, top_k, dim).sum(dim=1, dtype=accumulation_dtype).to(output_dtype)
 
 
 class LocalTokenDispatcher(TokenDispatcherBase[LocalDispatchState]):
-    def __init__(self, num_experts: int, top_k: int, token_group_alignment: int) -> None:
+    def __init__(
+        self, num_experts: int, top_k: int, token_group_alignment: int, *, allow_dropped: bool = False
+    ) -> None:
         super().__init__(num_experts, token_group_alignment)
         self.top_k = top_k
+        # Whether routing may drop routes by setting their expert ID to -1.
+        self.allow_dropped = allow_dropped
 
     def dispatch(
         self,
@@ -297,6 +318,7 @@ class LocalTokenDispatcher(TokenDispatcherBase[LocalDispatchState]):
             selected_experts_indices,
             num_experts=self.num_experts,
             top_k=self.top_k,
+            allow_dropped=self.allow_dropped,
         )
         scores_after_experts = None
         if score_before_experts:
@@ -326,6 +348,7 @@ class LocalTokenDispatcher(TokenDispatcherBase[LocalDispatchState]):
             num_tokens=state.num_tokens,
             route_indices_experts_sorted=state.route_indices_experts_sorted,
             scores_after_experts=state.scores_after_experts,
+            dropped_routes_top_k=self.top_k if self.allow_dropped else None,
         )
 
 
@@ -336,10 +359,14 @@ class TorchTokenDispatcher(TokenDispatcherBase[TorchDispatchState]):
         top_k: int,
         token_group_alignment: int,
         group: ProcessGroup,
+        *,
+        allow_dropped: bool = False,
     ) -> None:
         super().__init__(num_experts, token_group_alignment)
         self.top_k = top_k
         self.group = group
+        # Whether routing may drop routes by setting their expert ID to -1.
+        self.allow_dropped = allow_dropped
 
     def _dispatch_tokens(
         self,
@@ -373,6 +400,7 @@ class TorchTokenDispatcher(TokenDispatcherBase[TorchDispatchState]):
             selected_experts_indices,
             num_experts=self.num_experts,
             top_k=self.top_k,
+            allow_dropped=self.allow_dropped,
         )
         scores_after_experts = None
         if score_before_experts:
@@ -434,6 +462,7 @@ class TorchTokenDispatcher(TokenDispatcherBase[TorchDispatchState]):
             num_tokens=state.num_tokens,
             route_indices_experts_sorted=state.route_indices_experts_sorted,
             scores_after_experts=state.scores_after_experts,
+            dropped_routes_top_k=self.top_k if self.allow_dropped else None,
         )
 
 

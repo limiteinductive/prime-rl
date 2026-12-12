@@ -133,6 +133,106 @@ def test_per_rank_dispatch_matches_per_expert_dispatch(world_size):
                     torch.testing.assert_close(a, e, rtol=1e-5, atol=1e-6)
 
 
+def _drop_routes(scores, selected, rank, drop_all):
+    """Drops about a third of the routes (every route with drop_all) by setting their expert to -1, and returns the
+    scores a dense dispatch needs to match: zero on the dropped routes."""
+    dropped = torch.rand(selected.shape, generator=torch.Generator().manual_seed(100 + rank)) < 1 / 3
+    dropped |= drop_all
+    return selected.masked_fill(dropped, -1), scores.masked_fill(dropped, 0.0), dropped
+
+
+def _run_dropped(dispatcher, dense, x, scores, selected, rank, drop_all, score_before_experts, first_expert):
+    """The dispatch of routing with dropped routes, and a dense dispatch of the same routing with their scores zeroed,
+    whose score gradients are zero on the dropped routes. Also verifies dropped routes are actually omitted from
+    the routed rows and expert counts."""
+    dropped_selected, zeroed_scores, dropped = _drop_routes(scores, selected, rank, drop_all)
+    args = (score_before_experts, first_expert, rank + 10)
+    output, x_grad, scores_grad = _run(dense, x, zeroed_scores, selected, *args)
+    expected = (output, x_grad, scores_grad.masked_fill(dropped, 0.0))
+
+    observed_counts: list[torch.Tensor] = []
+    observed_rows: list[int] = []
+    base_experts = _scaled_square_experts(first_expert)
+
+    def _recording_experts(
+        routed_input: torch.Tensor, counts: torch.Tensor, host_counts: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        observed_counts.append(counts.detach().cpu())
+        observed_rows.append(routed_input.shape[0])
+        return base_experts(routed_input, counts, host_counts)
+
+    x_d = x.clone().requires_grad_()
+    scores_d = scores.clone().requires_grad_()
+    plan = dispatcher.plan(dropped_selected)
+    out_d = dispatcher.run(
+        x_d, scores_d, dropped_selected, _recording_experts, score_before_experts=score_before_experts, plan=plan
+    )
+    weight = torch.randn(out_d.shape, generator=torch.Generator().manual_seed(rank + 10)).to(out_d.device)
+    (out_d * weight).sum().backward()
+
+    # Verify dropped (-1) routes are physically omitted before all-to-all and expert permutation.
+    admitted = dropped_selected[dropped_selected >= 0]
+    expected_hist = torch.histc(admitted.float(), bins=NUM_EXPERTS, min=0, max=NUM_EXPERTS).to(torch.int64)
+    if dist.is_initialized():
+        dist.all_reduce(expected_hist)
+        num_local = NUM_EXPERTS // dist.get_world_size()
+        expected_local = expected_hist[first_expert : first_expert + num_local]
+    else:
+        expected_local = expected_hist
+    align = dispatcher.token_group_alignment
+    expected_aligned = ((expected_local + align - 1) // align).clamp_min(1) * align
+    expected_max_len = (int(expected_local.sum()) + len(expected_local) * align + align - 1) // align * align
+    assert len(observed_counts) == 1
+    assert torch.equal(observed_counts[0].long(), expected_aligned)
+    assert observed_rows[0] == expected_max_len
+
+    return (out_d.detach(), x_d.grad, scores_d.grad), expected
+
+
+@pytest.mark.parametrize("num_tokens", [0, 3, 8])
+@pytest.mark.parametrize("drop_all", [False, True])
+@pytest.mark.parametrize("score_before_experts", [False, True])
+def test_local_dispatch_skips_dropped_routes(num_tokens, drop_all, score_before_experts):
+    """Routes dropped with expert -1 match a dense dispatch that zeroes their scores, and the output keeps its
+    gradients when every route is dropped."""
+    x, scores, selected = _routing(0, num_tokens, False)
+    dispatcher = LocalTokenDispatcher(NUM_EXPERTS, TOP_K, 8, allow_dropped=True)
+    dense = LocalTokenDispatcher(NUM_EXPERTS, TOP_K, 8)
+    actual, expected = _run_dropped(dispatcher, dense, x, scores, selected, 0, drop_all, score_before_experts, 0)
+    for a, e in zip(actual, expected, strict=True):
+        torch.testing.assert_close(a, e, rtol=1e-5, atol=1e-6)
+
+
+def _dropped_routes_worker(rank: int, world_size: int, store_path: str, result_path: str) -> None:
+    store = dist.FileStore(store_path, world_size)
+    dist.init_process_group("gloo", store=store, rank=rank, world_size=world_size)
+    group = dist.group.WORLD
+    first_expert = rank * (NUM_EXPERTS // world_size)
+    results = []
+    for score_before_experts in (False, True):
+        x, scores, selected = _routing(rank, 5 + 3 * rank, False)
+        dispatcher = TorchTokenDispatcher(NUM_EXPERTS, TOP_K, 4, group, allow_dropped=True)
+        dense = TorchTokenDispatcher(NUM_EXPERTS, TOP_K, 4, group)
+        # Rank 1 drops every route, so it sends no tokens but still joins both all-to-alls, forward and backward.
+        args = (x, scores, selected, rank, rank == 1, score_before_experts, first_expert)
+        results.append(_run_dropped(dispatcher, dense, *args))
+    torch.save(results, f"{result_path}.{rank}")
+    dist.destroy_process_group()
+
+
+def test_per_expert_dispatch_skips_dropped_routes():
+    """The per-expert dispatch with dropped routes on 2 ranks, one of which drops every route, matches a dense
+    dispatch that zeroes their scores."""
+    world_size = 2
+    with tempfile.TemporaryDirectory() as tmp:
+        store_path, result_path = os.path.join(tmp, "store"), os.path.join(tmp, "result")
+        mp.spawn(_dropped_routes_worker, args=(world_size, store_path, result_path), nprocs=world_size)
+        for rank in range(world_size):
+            for actual, expected in torch.load(f"{result_path}.{rank}"):
+                for a, e in zip(actual, expected, strict=True):
+                    torch.testing.assert_close(a, e, rtol=1e-5, atol=1e-6)
+
+
 class _DispatchBlock(nn.Module):
     def __init__(self, dispatcher, experts) -> None:
         super().__init__()
