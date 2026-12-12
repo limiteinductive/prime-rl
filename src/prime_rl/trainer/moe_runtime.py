@@ -147,6 +147,11 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
     dispatch = config.moe.dispatch
     is_mega_moe = isinstance(dispatch, MegaMoeMoEDispatchConfig)
     ep_mesh = parallel_dims.get_mesh("ep") if parallel_dims.ep_enabled else None
+    prefix_credit = config.moe.prefix_credit
+    if prefix_credit is not None:
+        from prime_rl.trainer.models.layers.prefix_credit import attach_prefix_credit, validate_prefix_credit_runtime
+
+        prefix_credit_groups = validate_prefix_credit_runtime(config, parallel_dims)
     if is_mega_moe:
         if ep_mesh is None:
             raise ValueError(
@@ -224,6 +229,8 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
         else:
             raise TypeError(f"Unsupported MoE dispatch config: {type(dispatch).__name__}")
         moe.set_token_dispatcher(token_dispatcher)
+        if prefix_credit is not None:
+            attach_prefix_credit(moe, prefix_credit, prefix_credit_groups)
 
         if ep_mesh is not None:
             parallelize_module(moe.experts, device_mesh=ep_mesh, parallelize_plan=ExpertWeightParallel())

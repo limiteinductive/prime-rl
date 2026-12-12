@@ -60,6 +60,15 @@ class TrainerSection(BaseTrainerConfig):
             )
         return self
 
+    @model_validator(mode="after")
+    def validate_prefix_credit_router_replay(self):
+        if self.model.moe.prefix_credit is not None and not self.enable_router_replay:
+            raise ValueError(
+                "model.moe.prefix_credit in RL requires trainer.enable_router_replay = true (with ranked top-k "
+                "proposals; matching inference-side prefix-credit admission is required for exact on-policy RL)."
+            )
+        return self
+
 
 class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
     """Config of the RL trainer process. The ``rl`` launcher fills the fields it adds to ``TrainerSection``: the

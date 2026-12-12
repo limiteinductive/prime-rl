@@ -205,6 +205,12 @@ class SupervisedTrainerSection(TrainerRunConfig):
         return self
 
     @model_validator(mode="after")
+    def reject_prefix_credit_in_supervised(self):
+        if self.model.moe.prefix_credit is not None:
+            raise ValueError("model.moe.prefix_credit is only supported in the RL trainer, not SFT or pretraining.")
+        return self
+
+    @model_validator(mode="after")
     def auto_setup_val(self):
         if not isinstance(self.val, ValConfig):
             return self

@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import torch.nn.functional as F
@@ -21,6 +21,9 @@ from prime_rl.trainer.models.layers.expert_compute import (
 )
 from prime_rl.trainer.models.layers.fp32_linear import FP32Linear
 from prime_rl.trainer.models.layers.mlp import ExpertType, FeedForward
+
+if TYPE_CHECKING:
+    from prime_rl.trainer.models.layers.prefix_credit import PrefixCreditAdmission
 
 ScoreFuncType = Literal["softmax", "sigmoid", "topk_softmax", "sqrtsoftplus"]
 
@@ -169,6 +172,8 @@ class TokenChoiceTopKRouter(nn.Module):
         self.route_scale = route_scale
         self.topk_sorted = topk_sorted
         self.force_balanced = False
+        # Causal Prefix-Credit Routing admission of the ranked routes (`model.moe.prefix_credit`).
+        self.prefix_credit: PrefixCreditAdmission | None = None
 
     def forward(
         self,
@@ -185,7 +190,8 @@ class TokenChoiceTopKRouter(nn.Module):
                 - top_scores (torch.Tensor):
                     Routing scores for selected experts with shape ``(bs*slen, top_k)``.
                 - selected_experts_indices (torch.Tensor):
-                    Expert indices selected for each token with shape ``(bs*slen, top_k)``.
+                    Expert indices selected for each token with shape ``(bs*slen, top_k)``; ``-1`` marks a
+                    route that prefix-credit admission dropped.
                 - num_tokens_per_expert (torch.Tensor):
                     Number of tokens assigned to each expert with shape ``(num_experts,)``.
                 - routing_confidence_sum (torch.Tensor):
@@ -247,7 +253,14 @@ class TokenChoiceTopKRouter(nn.Module):
             top_scores = top_scores / denominator
         top_scores = top_scores * self.route_scale
 
+        if self.prefix_credit is not None:
+            top_logits = None
+            if self.score_func in ("softmax", "topk_softmax"):
+                top_logits = logits.gather(dim=1, index=selected_experts_indices)
+            top_scores, selected_experts_indices = self.prefix_credit(top_scores, selected_experts_indices, top_logits)
+
         # group tokens together by expert indices from 0 to num_experts and pass that to experts forward
+        # (histc ignores dropped -1 routes, so EP imbalance and load metrics reflect admitted traffic).
         num_tokens_per_expert = torch.histc(
             selected_experts_indices.reshape(-1).float(),
             bins=self.num_experts,

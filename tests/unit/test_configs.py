@@ -598,6 +598,10 @@ def test_moe_runtime_defaults_are_independent_from_dense_quantization():
                 "dispatch": {"type": "deepep"},
             },
         },
+        {"ep": 2, "moe": {"prefix_credit": {}}},
+        {"moe": {"prefix_credit": {"num_groups": 4, "b_max": 256, "b_0": 0.0, "backend": "reference"}}},
+        {"moe": {"prefix_credit": {"rank_thresholds": [1, 8, 8], "per_token_shard_cap": 1, "num_groups": 2}}},
+        {"moe": {"prefix_credit": {"num_groups": 2}}, "ac": {"mode": "full"}, "compile": {}},
     ],
 )
 def test_supported_moe_runtime_configs(model):
@@ -668,6 +672,23 @@ def test_moe_compute_apply_to_cli(selection, selected):
             {"ep": 2, "moe": {"compute": {"type": "bf16", "backend": "gathered"}}},
             'requires model.moe.dispatch.token_copies = "per_rank"',
         ),
+        ({"moe": {"prefix_credit": {"b_max": 128, "b_0": 0.0}}}, "must be <= 127"),
+        ({"moe": {"prefix_credit": {"b_max": 4, "b_0": 8.0}}}, r"b_0 \(8.0\) must be <="),
+        ({"moe": {"prefix_credit": {"b_max": 4, "b_0": 0.0, "rank_thresholds": [2, 1]}}}, "nondecreasing"),
+        ({"moe": {"prefix_credit": {"b_max": 4, "b_0": 0.0, "rank_thresholds": [1, 5]}}}, r"integers in \[1, 4\]"),
+        ({"moe": {"prefix_credit": {"c_shard": 0.0}}}, "greater than 0"),
+        ({"ep": 1, "moe": {"prefix_credit": {}}}, "model.ep > 1 or an explicit num_groups"),
+        ({"cp": 2, "moe": {"prefix_credit": {"num_groups": 2}}}, "context parallelism"),
+        (
+            {"moe": {"prefix_credit": {"num_groups": 2}, "dispatch": {"type": "torch", "token_copies": "per_rank"}}},
+            'token_copies = "per_expert"',
+        ),
+        (
+            {"moe": {"prefix_credit": {"num_groups": 2}, "compute": {"type": "bf16", "backend": "sonicmoe"}}},
+            "BF16 torch expert compute",
+        ),
+        ({"moe": {"prefix_credit": {"num_groups": 2}}, "ac": {"token_chunk_size": 16}}, "token_chunk_size"),
+        ({"moe": {"prefix_credit": {"num_groups": 2}}, "ac": {"mode": "full"}, "compile": None}, "model.compile"),
     ],
 )
 def test_invalid_moe_runtime_configs_fail(model, message):

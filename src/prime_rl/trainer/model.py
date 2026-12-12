@@ -995,6 +995,8 @@ def _reset_runtime_moe_buffers(model: nn.Module) -> None:
         if isinstance(module, MoE) and module.tokens_per_expert.device.type != "meta":
             module.tokens_per_expert.zero_()
             module.routing_confidence_sum.zero_()
+            if module.router.prefix_credit is not None:
+                module.router.prefix_credit.reset_tables()
 
 
 def _is_flash_attn_3_available() -> bool:

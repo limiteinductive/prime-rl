@@ -8,6 +8,7 @@ This page covers the specialized features layered on top of the core training st
   - [Router Precision](#router-precision)
   - [LM Head Precision](#lm-head-precision)
   - [Expert Parallelism Backends](#expert-parallelism-backends)
+  - [Causal Prefix-Credit Routing](#causal-prefix-credit-routing)
   - [Runtime Fusions](#runtime-fusions)
 - [Multimodal Training](#multimodal-training)
   - [Supported Families](#supported-families)
@@ -163,6 +164,21 @@ A model can keep parameters out of FSDP's BF16 cast when its checkpoint stores t
 type = "deepep"
 num_sms = 32
 ```
+
+### Causal Prefix-Credit Routing
+
+`[trainer.model.moe.prefix_credit]` filters each token's ranked top-k routes before dispatch. Every sequence keeps an integer credit reservoir per expert group (one group per EP rank), refilled by an exact rational clock at `c_shard` times the group's fair share `top_k / num_groups` and capped at `b_max`. A route is admitted only while its group's balance reaches the route's rank threshold, and admission spends one credit; each document starts from `b_0` credits. This bounds every rank's admitted calls over any window of a sequence using only that sequence's past tokens. Dropped routes are skipped by the dispatcher, and the admitted routing weights are rescaled to keep each token's routed weight mass (an all-dropped token outputs zero).
+
+```toml
+[trainer.model.moe.prefix_credit]
+c_shard = 1.5
+b_max = 64
+b_0 = 32.0
+per_token_shard_cap = 2   # optional cap on one token's calls to one rank
+backend = "reference"     # pure-PyTorch scan
+```
+
+It is RL-only and requires `trainer.enable_router_replay = true` (standalone throughput benchmarking with `trainer.data.fake` is also supported): the trainer admits the replayed ranked routes, so exact on-policy training needs the same admission at inference. It supports the per-expert torch dispatch (`token_copies = "per_expert"`, BF16 transport) with BF16 torch expert compute and sorted top-k routing. It does not support context parallelism, `model.ac.token_chunk_size` or `debug.force_balanced_routing`, and activation checkpointing requires `model.compile`. Without EP, set `num_groups`.
 
 ### Runtime Fusions
 

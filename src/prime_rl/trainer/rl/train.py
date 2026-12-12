@@ -59,6 +59,7 @@ from prime_rl.trainer.rl.loss import (
     shift_tensor_right,
 )
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, support_replay_mask
+from prime_rl.trainer.models.layers.prefix_credit import maybe_prefix_credit_context
 from prime_rl.trainer.rl.annotations import AnnotationWriter
 from prime_rl.trainer.rl.warmup import warmup
 from prime_rl.trainer.model import (
@@ -570,7 +571,17 @@ def train(config: TrainerConfig):
                 )
 
             # Forward pass with per-token temperatures
-            with maybe_record_function("forward"), maybe_activation_offloading(config.model.ac_offloading, model):
+            with (
+                maybe_record_function("forward"),
+                maybe_activation_offloading(config.model.ac_offloading, model),
+                maybe_prefix_credit_context(
+                    config.model.moe.prefix_credit,
+                    input_ids=input_ids,
+                    seq_lens=seq_lens,
+                    position_ids=position_ids,
+                    padding=micro_batch["padding"],
+                ),
+            ):
                 out = forward(
                     model,
                     input_ids,
@@ -801,6 +812,19 @@ def train(config: TrainerConfig):
             dropped_micro_batches = int(failed.sum().item())
             if dropped:
                 logger.warning(f"Dropped {len(dropped)} micro batches whose samples could not be fetched")
+            if config.model.moe.prefix_credit is not None and config.enable_router_replay:
+                # Synchronize replay completeness before entering collectives so a single rank with a
+                # replay-less rollout never strands peers inside FSDP/EP all-to-alls.
+                missing_replay = any(
+                    mb["routed_experts"] is None for idx, mb in enumerate(micro_batches) if idx not in dropped
+                )
+                missing_flag = torch.tensor(int(missing_replay), device="cuda")
+                dist.all_reduce(missing_flag, op=dist.ReduceOp.MAX)
+                if bool(missing_flag.item()):
+                    raise RuntimeError(
+                        "Prefix-Credit Routing with enable_router_replay=True requires complete routed_experts "
+                        "replay rows on every active micro-batch; refusing to silently reroute with the trainer gate."
+                    )
         load_data_time = time.perf_counter() - load_data_start_time
         logger.debug(f"Loaded batch in {format_time(load_data_time)}")
 

@@ -223,6 +223,57 @@ MoEDispatchConfig: TypeAlias = Annotated[
 ]
 
 
+class PrefixCreditConfig(BaseConfig):
+    """Causal Prefix-Credit Routing (trainer-side integration): per-sequence, per-EP-rank integer credit reservoirs
+    with an exact rational refill clock and rank-graded admission thresholds. Bounds each EP rank's admitted calls
+    over any window without reading other sequences or future tokens. Assumes ranked top-k expert proposals (including
+    when replayed via ``enable_router_replay``); exact on-policy RL additionally requires matching rollout-side
+    admission."""
+
+    c_shard: float = Field(1.5, gt=0.0)
+    """Long-run credit refill rate as a multiple of each EP rank's fair share ``top_k / num_groups``."""
+
+    b_max: int = Field(64, ge=1, le=2**31 - 1)
+    """Maximum reservoir depth per sequence, layer, and EP group (<= 127 for CuTeDSL prefill)."""
+
+    b_0: float = Field(32.0, ge=0.0)
+    """Initial credit balance on each EP group at document start (BOS reset)."""
+
+    rank_thresholds: list[int] | None = None
+    """Optional nondecreasing per-rank reserve thresholds in ``[1, b_max]`` of length ``top_k``.
+    ``None`` defaults to a graded two-rank linear ladder scaled to ``b_max`` when ``b_max >= 16``, or
+    all-ones (ungraded) otherwise."""
+
+    per_token_shard_cap: int | None = Field(None, ge=1)
+    """Optional cap ``m`` on calls admitted from one token onto any single EP rank (bounds single-step decode load at
+    ``m * num_groups / top_k`` times fair share)."""
+
+    num_groups: int | None = Field(None, ge=1)
+    """Number of EP credit groups ``G``. ``None`` uses ``model.ep`` when expert parallelism is enabled."""
+
+    backend: Literal["auto", "cutedsl", "reference"] = "auto"
+    """Admission kernel backend: ``auto`` uses the SM90 CuTeDSL parallel-chunked scan on CUDA (failing closed if
+    unavailable) and the pure-PyTorch reference on CPU."""
+
+    @model_validator(mode="after")
+    def validate_credit_bounds(self):
+        if self.backend != "reference" and self.b_max > 127:
+            raise ValueError(
+                f"prefix_credit.b_max ({self.b_max}) must be <= 127 for backend={self.backend!r} "
+                "(use backend='reference' on CPU for larger reservoir depths)."
+            )
+        if self.b_0 > self.b_max:
+            raise ValueError(f"prefix_credit.b_0 ({self.b_0}) must be <= prefix_credit.b_max ({self.b_max}).")
+        if self.rank_thresholds is not None:
+            if not self.rank_thresholds:
+                raise ValueError("prefix_credit.rank_thresholds must be non-empty when set.")
+            if any(type(v) is not int or not 1 <= v <= self.b_max for v in self.rank_thresholds):
+                raise ValueError(f"prefix_credit.rank_thresholds entries must be integers in [1, {self.b_max}].")
+            if any(a > b for a, b in zip(self.rank_thresholds, self.rank_thresholds[1:])):
+                raise ValueError("prefix_credit.rank_thresholds must be nondecreasing.")
+        return self
+
+
 class MoERuntimeConfig(BaseConfig):
     """Independent routed-expert compute and token-dispatch choices."""
 
@@ -231,6 +282,9 @@ class MoERuntimeConfig(BaseConfig):
 
     dispatch: MoEDispatchConfig = TorchMoEDispatchConfig()
     """How routed tokens move to and from the expert-parallel ranks."""
+
+    prefix_credit: PrefixCreditConfig | None = None
+    """Optional Causal Prefix-Credit Routing admission filter on top of top-k routing."""
 
     @model_validator(mode="after")
     def gathered_requires_fused_dispatch(self):

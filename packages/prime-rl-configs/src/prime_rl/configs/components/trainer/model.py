@@ -6,6 +6,7 @@ from pydantic import Field, field_validator, model_validator
 from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.model import BaseModelConfig, VLMConfig
 from prime_rl.configs.components.trainer.moe import (
+    BF16MoEComputeConfig,
     MoERuntimeConfig,
     MXFP8MoEComputeConfig,
     MXFP8Recipe,
@@ -306,11 +307,44 @@ class TrainerModelConfig(BaseModelConfig):
 
     @model_validator(mode="after")
     def validate_moe_runtime(self):
+        compute = self.moe.compute
+        dispatch = self.moe.dispatch
+        pc = self.moe.prefix_credit
+        if pc is not None:
+            if self.cp > 1:
+                raise ValueError("model.moe.prefix_credit is not yet supported with context parallelism (cp > 1).")
+            if self.ac is not None and self.ac.token_chunk_size is not None:
+                raise ValueError(
+                    "model.moe.prefix_credit is not compatible with model.ac.token_chunk_size "
+                    "(token-chunked checkpointing splits sequences mid-document)."
+                )
+            if self.ac is not None and self.compile is None:
+                raise ValueError(
+                    "model.moe.prefix_credit with activation checkpointing requires model.compile to be enabled "
+                    "(eager CUDA checkpoint recomputation runs on an autograd worker thread without the caller's "
+                    "ContextVar)."
+                )
+            if self.debug.force_balanced_routing:
+                raise ValueError("model.moe.prefix_credit is not compatible with debug.force_balanced_routing.")
+            if not isinstance(dispatch, TorchMoEDispatchConfig) or dispatch.token_copies != "per_expert":
+                raise ValueError(
+                    'model.moe.prefix_credit currently requires model.moe.dispatch.type = "torch" with '
+                    'token_copies = "per_expert".'
+                )
+            if dispatch.transport != "bf16":
+                raise ValueError(
+                    f'model.moe.prefix_credit requires BF16 torch dispatch transport, got "{dispatch.transport}".'
+                )
+            if not (isinstance(compute, BF16MoEComputeConfig) and compute.backend == "torch"):
+                raise ValueError(
+                    "model.moe.prefix_credit currently requires BF16 torch expert compute "
+                    '(model.moe.compute = {type = "bf16", backend = "torch"}).'
+                )
+            if self.ep == 1 and pc.num_groups is None:
+                raise ValueError("model.moe.prefix_credit requires model.ep > 1 or an explicit num_groups.")
         if self.ep == 1:
             return self
 
-        compute = self.moe.compute
-        dispatch = self.moe.dispatch
         if isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.transport == "mxfp8":
             if not isinstance(compute, MXFP8MoEComputeConfig):
                 raise ValueError("MXFP8 transport requires model.moe.compute.type='mxfp8'.")
