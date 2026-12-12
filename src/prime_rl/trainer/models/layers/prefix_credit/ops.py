@@ -1,5 +1,6 @@
-"""Prefix-credit admission: the `prime_rl::prefix_credit_admit` custom op over a pure-PyTorch sequential reference
-scan, with its fake implementation, and the functional `prefix_credit_admit` that rescales the admitted weights."""
+"""Prefix-credit admission: the `prime_rl::prefix_credit_admit` custom op over the SM90 CuTeDSL kernels or a
+pure-PyTorch sequential reference scan, with its fake implementation, and the functional `prefix_credit_admit` that
+rescales the admitted weights."""
 
 from typing import Literal
 
@@ -13,6 +14,7 @@ from prime_rl.trainer.models.layers.prefix_credit.clock import (
     _validate_inputs,
     rescale_admitted_weights,
 )
+from prime_rl.trainer.models.layers.prefix_credit.kernels import check_cutedsl_device, run_cutedsl_mask
 
 Backend = Literal["auto", "cutedsl", "reference"]
 
@@ -93,10 +95,24 @@ def _prefix_credit_admit_op(
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Opaque admission custom op returning ``(admitted_mask, bal_out, t_doc_out, group_counts)``."""
     if backend == "cutedsl" or (backend == "auto" and ids.is_cuda):
-        raise RuntimeError(
-            f"prefix_credit backend={backend!r} on CUDA needs the SM90 CuTeDSL kernels; set backend='reference' to "
-            "run the pure-PyTorch scan."
-        )
+        check_cutedsl_device(ids.device, backend)
+        if ids.numel() > 0:
+            return run_cutedsl_mask(
+                ids,
+                expert_to_group,
+                initial,
+                thresholds,
+                is_valid,
+                is_bos,
+                bal_in,
+                t_doc_in,
+                seq_phase,
+                b_max=b_max,
+                per_token_shard_cap=per_token_shard_cap,
+                base_refill=base_refill,
+                clock_p=clock_p,
+                clock_q=clock_q,
+            )
     return _admit_mask_reference(
         ids,
         expert_to_group,

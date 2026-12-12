@@ -175,8 +175,10 @@ c_shard = 1.5
 b_max = 64
 b_0 = 32.0
 per_token_shard_cap = 2   # optional cap on one token's calls to one rank
-backend = "reference"     # pure-PyTorch scan
+backend = "auto"          # CuTeDSL kernels on CUDA, the pure-PyTorch scan on CPU
 ```
+
+`backend = "auto"` (default) and `"cutedsl"` run the admission scan as CuTeDSL kernels on SM90+ GPUs (`nvidia-cutlass-dsl`) and fail if they are unavailable; `"reference"` runs the pure-PyTorch scan anywhere. The CuTeDSL prefill needs `b_max <= 127`.
 
 It is RL-only and requires `trainer.enable_router_replay = true` (standalone throughput benchmarking with `trainer.data.fake` is also supported): the trainer admits the replayed ranked routes, so exact on-policy training needs the same admission at inference. It supports the per-expert torch dispatch (`token_copies = "per_expert"`, BF16 transport) with BF16 torch expert compute and sorted top-k routing. It does not support context parallelism, `model.ac.token_chunk_size` or `debug.force_balanced_routing`, and activation checkpointing requires `model.compile`. Without EP, set `num_groups`.
 

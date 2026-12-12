@@ -26,8 +26,14 @@ from prime_rl.trainer.models.layers.prefix_credit import (
     prefix_credit_batch_context,
     prefix_credit_decode_step,
 )
+from prime_rl.trainer.models.layers.prefix_credit.kernels import _CUTEDSL_CACHE
 from prime_rl.trainer.moe_runtime import configure_moe_runtime
 from prime_rl.trainer.parallel_dims import ParallelDims
+
+requires_sm90 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
+    reason="the CuTeDSL kernels need an SM90+ GPU",
+)
 
 
 def _scalar_oracle(ids, weights, tables, is_valid, is_bos, bal_in, pos_in, seq_phase):
@@ -438,15 +444,22 @@ def _compiled_checkpointed_blocks(backend="reference", device="cpu"):
     return plain, wrapped, torch.compile(wrapped, backend="aot_eager", fullgraph=True)
 
 
-def test_compiled_activation_checkpointing_needs_the_context_for_the_forward_only():
+@pytest.mark.parametrize(
+    ("backend", "device"),
+    [
+        ("reference", "cpu"),
+        pytest.param("cutedsl", "cuda", marks=[pytest.mark.gpu, requires_sm90]),
+    ],
+)
+def test_compiled_activation_checkpointing_needs_the_context_for_the_forward_only(backend, device):
     """The compiled graph takes the metadata as inputs, so the recompute in a backward outside the context is exact."""
-    plain, wrapped, compiled = _compiled_checkpointed_blocks("reference", "cpu")
-    replay = torch.tensor([[[0, 1]] * 6], dtype=torch.int64)
+    plain, wrapped, compiled = _compiled_checkpointed_blocks(backend, device)
+    replay = torch.tensor([[[0, 1]] * 6], dtype=torch.int64, device=device)
     outputs = []
     # Two packings of the same tokens: the BOS reset at t=3 re-admits routes the single document blocks.
     for seq_lens in ([3, 3], [6]):
-        pc_meta = build_packed_metadata(bs=1, slen=6, device=torch.device("cpu"), seq_lens=torch.tensor(seq_lens))
-        x0 = torch.randn(1, 6, 6, generator=torch.Generator().manual_seed(5)).requires_grad_()
+        pc_meta = build_packed_metadata(bs=1, slen=6, device=torch.device(device), seq_lens=torch.tensor(seq_lens))
+        x0 = torch.randn(1, 6, 6, generator=torch.Generator().manual_seed(5)).to(device).requires_grad_()
         x1 = x0.detach().clone().requires_grad_()
         with prefix_credit_batch_context(is_valid=pc_meta.is_valid, is_bos=pc_meta.is_bos, seq_phase=pc_meta.seq_phase):
             y0 = plain(x0, replay)
@@ -491,3 +504,62 @@ def test_runtime_guardrails_missing_context_and_trainer_sections():
         )
     with pytest.raises(ValueError, match="RL trainer"):
         SFTTrainerSection.model_validate({"model": {"moe": {"prefix_credit": {"num_groups": 2}}}})
+
+
+@pytest.mark.gpu
+@requires_sm90
+@pytest.mark.parametrize("T", [1, 130])
+def test_cutedsl_prefill_matches_reference(T):
+    """T=130 covers two full 64-token chunks and a 2-token tail; T=1 takes the decode kernel."""
+    args = _random_packed_case(T, seed=T, device="cuda")
+    _assert_same_admission(
+        prefix_credit_admit(*args, backend="cutedsl"), prefix_credit_admit(*args, backend="reference")
+    )
+    cache_snapshot = dict(_CUTEDSL_CACHE)
+    # Per-sequence [B] phases take the broadcast path of the per-token [B, T] layout without recompiling.
+    per_seq = (*args[:-1], args[-1][:, 0].contiguous())
+    _assert_same_admission(
+        prefix_credit_admit(*per_seq, backend="cutedsl"), prefix_credit_admit(*per_seq, backend="reference")
+    )
+    assert dict(_CUTEDSL_CACHE) == cache_snapshot
+    if T == 1:
+        # Non-unit singleton strides (e.g. (1, 0) broadcast slice and (2,) 1-D slice) must normalize to stride 1.
+        ids, weights, tables, is_valid, is_bos, bal, pos, phase = _rows(args, [0])
+        strided_phase = phase.expand(1, 3)[:, :1]
+        strided_pos = torch.repeat_interleave(pos, 2)[::2]
+        assert strided_phase.stride() == (1, 0) and strided_pos.stride() == (2,)
+        _assert_same_admission(
+            prefix_credit_admit(
+                ids, weights, tables, is_valid, is_bos, bal, strided_pos, strided_phase, backend="cutedsl"
+            ),
+            prefix_credit_admit(
+                ids, weights, tables, is_valid, is_bos, bal, strided_pos, strided_phase, backend="reference"
+            ),
+        )
+        assert dict(_CUTEDSL_CACHE) == cache_snapshot
+    else:
+        # Dynamic (B, T) layouts reuse the compiled prefill kernel across different batch sizes and lengths.
+        other = _rows(_random_packed_case(64, seed=64, device="cuda"), [0, 2, 4])
+        _assert_same_admission(
+            prefix_credit_admit(*other, backend="cutedsl"), prefix_credit_admit(*other, backend="reference")
+        )
+        assert dict(_CUTEDSL_CACHE) == cache_snapshot
+        # The prefill LUTs clamp an out-of-range carried balance into [0, b_max] instead of indexing out of bounds.
+        ids, weights, tables, is_valid, is_bos, bal, pos, phase = args
+        oob = bal + torch.tensor([-40, 40], dtype=torch.int32, device="cuda").repeat(3)
+        clamped = oob.clamp(0, tables.spec.b_max)
+        _assert_same_admission(
+            prefix_credit_admit(ids, weights, tables, is_valid, is_bos, oob, pos, phase, backend="cutedsl"),
+            prefix_credit_admit(ids, weights, tables, is_valid, is_bos, clamped, pos, phase, backend="reference"),
+        )
+
+
+@pytest.mark.gpu
+@requires_sm90
+def test_cutedsl_decode_steps_match_reference():
+    args = _random_packed_case(17, seed=17, device="cuda")
+    expected = _decode_token_by_token(args, backend="reference")
+    keys_before = set(_CUTEDSL_CACHE)
+    _assert_same_admission(_decode_token_by_token(args, backend="cutedsl"), expected)
+    # All 17 sliced decode steps share at most one compiled decode kernel.
+    assert len(set(_CUTEDSL_CACHE) - keys_before) <= 1
